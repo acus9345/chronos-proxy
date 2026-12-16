@@ -515,7 +515,22 @@ export class CoWSqliteEngine {
     ) {
       return false;
     }
-    return JSON.stringify(a) === JSON.stringify(b);
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+        return false;
+      }
+      return a.every((item, idx) => CoWSqliteEngine.deepEqual(item, b[idx]));
+    }
+    const recA = a as Record<string, unknown>;
+    const recB = b as Record<string, unknown>;
+    const keysA = Object.keys(recA);
+    const keysB = Object.keys(recB);
+    if (keysA.length !== keysB.length) return false;
+    return keysA.every(
+      (k) =>
+        Object.prototype.hasOwnProperty.call(recB, k) &&
+        CoWSqliteEngine.deepEqual(recA[k], recB[k])
+    );
   }
 
   public getSnapshot(snapshotId: string): SqliteSnapshot | undefined {

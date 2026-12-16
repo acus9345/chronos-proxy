@@ -40,7 +40,7 @@ export class DiffAndRedactionEngine {
     for (const [key, val] of Object.entries(headers)) {
       if (val === undefined) continue;
       if (this.shouldRedactKey(key)) {
-        if (typeof val === 'string' && val.startsWith('Bearer ')) {
+        if (typeof val === 'string' && /^bearer\s+/i.test(val)) {
           out[key] = 'Bearer [REDACTED_BY_CHRONOS]';
         } else {
           out[key] = '[REDACTED_BY_CHRONOS]';

@@ -199,9 +199,6 @@ export class ChronosProxyServer {
       throw new Error(`Cannot replay unknown frame: ${frameId}`);
     }
 
-    this.sqliteEngine.restoreSnapshot(original.preSnapshotId);
-    this.activeHeadSnapshotId = original.preSnapshotId;
-
     const rawVault = this.rawReplayVault.get(original.id);
     const replayHeaders = rawVault
       ? { ...rawVault.headers, 'x-chronos-replay-of': original.id }
@@ -210,12 +207,13 @@ export class ChronosProxyServer {
       ? rawVault.bodyBuffer
       : Buffer.from(original.request.bodyText, 'utf8');
 
-    const replayedFrame = await this.executeProxiedRequest({
+    const { frame: replayedFrame } = await this.executeProxiedRequest({
       method: original.method,
       path: original.path,
       headers: replayHeaders,
       bodyBuffer: replayBody,
       replayedFromFrameId: original.id,
+      restoreSnapshotId: original.preSnapshotId,
     });
 
     const driftReport = DiffAndRedactionEngine.buildReplayDriftReport(
@@ -259,15 +257,16 @@ export class ChronosProxyServer {
       const bodyBuffer = Buffer.concat(chunks);
 
       const method = (req.method?.toUpperCase() ?? 'GET') as HttpMethod;
-      const frame = await this.executeProxiedRequest({
-        method,
-        path: reqUrl,
-        headers: req.headers as Record<string, string | string[] | undefined>,
-        bodyBuffer,
-      });
+      const { frame, rawResponseHeaders, rawResponseBody } =
+        await this.executeProxiedRequest({
+          method,
+          path: reqUrl,
+          headers: req.headers as Record<string, string | string[] | undefined>,
+          bodyBuffer,
+        });
 
       const responseHeaders: Record<string, string | string[]> = {};
-      for (const [hk, hv] of Object.entries(frame.response.headers)) {
+      for (const [hk, hv] of Object.entries(rawResponseHeaders)) {
         const lower = hk.toLowerCase();
         if (lower === 'transfer-encoding' || lower === 'content-length') continue;
         responseHeaders[hk] = hv;
@@ -277,7 +276,7 @@ export class ChronosProxyServer {
       responseHeaders['x-chronos-post-snapshot'] = frame.postSnapshotId;
 
       res.writeHead(frame.statusCode, responseHeaders);
-      res.end(frame.response.bodyText);
+      res.end(rawResponseBody);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       res.writeHead(502, { 'content-type': 'application/json' });
@@ -296,7 +295,12 @@ export class ChronosProxyServer {
     headers: Record<string, string | string[] | undefined>;
     bodyBuffer: Buffer;
     replayedFromFrameId?: string;
-  }): Promise<TimelineFrame> {
+    restoreSnapshotId?: string;
+  }): Promise<{
+    frame: TimelineFrame;
+    rawResponseHeaders: Record<string, string | string[]>;
+    rawResponseBody: Buffer;
+  }> {
     let releaseLock!: () => void;
     const prevLock = this.requestLock;
     this.requestLock = new Promise<void>((resolve) => {
@@ -307,6 +311,10 @@ export class ChronosProxyServer {
 
     try {
       const t0 = process.hrtime.bigint();
+      if (params.restoreSnapshotId) {
+        this.sqliteEngine.restoreSnapshot(params.restoreSnapshotId);
+        this.activeHeadSnapshotId = params.restoreSnapshotId;
+      }
       const preSnap = this.sqliteEngine.captureSnapshot();
       const tPreSnap = process.hrtime.bigint();
 
@@ -477,7 +485,11 @@ export class ChronosProxyServer {
       }
 
       this.broadcastSseEvent('frame', frame);
-      return frame;
+      return {
+        frame,
+        rawResponseHeaders: upstreamResult.headers,
+        rawResponseBody: upstreamResult.bodyBuffer,
+      };
     } finally {
       releaseLock();
     }

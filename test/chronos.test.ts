@@ -16,8 +16,10 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import * as http from 'node:http';
 import { CoWSqliteEngine } from '../src/sqlite-engine.js';
 import { DiffAndRedactionEngine } from '../src/diff-engine.js';
+import { ChronosProxyServer } from '../src/proxy-server.js';
 import { startDemoEnvironment } from '../src/cli.js';
 
 describe('ChronosProxy Core Engine & Time-Machine Suite', () => {
@@ -184,5 +186,57 @@ describe('ChronosProxy Core Engine & Time-Machine Suite', () => {
       await env.proxy.stop();
       await new Promise<void>((resolve) => env.upstreamServer.close(() => resolve()));
     }
+  });
+
+  it('forwards unredacted response bodies and headers to clients while redacting stored TimelineFrames', async () => {
+    const dbPath = path.join(os.tmpdir(), `chronos-passthrough-${Date.now()}.sqlite`);
+    tempFiles.push(dbPath);
+
+    const upstream = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'set-cookie': 'session=live_cookie_abc; HttpOnly',
+      });
+      res.end(JSON.stringify({ ok: true, token: 'live_jwt_999' }));
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    const upstreamAddr = upstream.address() as { port: number };
+
+    const proxy = new ChronosProxyServer({
+      listenPort: 0,
+      listenHost: '127.0.0.1',
+      targetUrl: `http://127.0.0.1:${upstreamAddr.port}`,
+      sqlitePath: dbPath,
+    });
+    const bound = await proxy.start();
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${bound.port}/v1/login`, {
+        method: 'POST',
+        headers: { authorization: 'bearer lower_case_secret' },
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('set-cookie'), 'session=live_cookie_abc; HttpOnly');
+      const liveBody = (await res.json()) as { ok: boolean; token: string };
+      assert.equal(liveBody.token, 'live_jwt_999');
+
+      const frames = proxy.getFrames();
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].request.headers.authorization, 'Bearer [REDACTED_BY_CHRONOS]');
+      assert.equal(frames[0].response.headers['set-cookie'], '[REDACTED_BY_CHRONOS]');
+      const recordedBody = JSON.parse(frames[0].response.bodyText) as { ok: boolean; token: string };
+      assert.equal(recordedBody.token, '[REDACTED_BY_CHRONOS]');
+    } finally {
+      await proxy.stop();
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+
+  it('treats reordered nested object keys in SQLite logical rows as unchanged', () => {
+    const diffs = CoWSqliteEngine.computeLogicalRowDiffs(
+      { configs: [{ id: 'cfg_1', meta: { a: 1, b: 2 } }] },
+      { configs: [{ id: 'cfg_1', meta: { b: 2, a: 1 } }] }
+    );
+    assert.equal(diffs.length, 0);
   });
 });
